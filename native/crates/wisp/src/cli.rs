@@ -76,7 +76,7 @@ pub fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "warn,wisp=info,wisp_engine=info".into()),
+                .unwrap_or_else(|_| "warn,iroh=error,wisp=info,wisp_engine=info".into()),
         )
         .with_writer(std::io::stderr)
         .without_time()

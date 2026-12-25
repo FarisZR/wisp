@@ -385,12 +385,12 @@ impl Inner {
         };
 
         let (send, mut recv) = conn.open_bi().await.map_err(anyhow::Error::from)?;
-        let mut send = ResetOnDrop(send);
+        let mut send = ResetOnDrop(send, job.clone());
         proto::write_msg(&mut send.0, &Msg::Offer(offer)).await?;
         let reply = tokio::time::timeout(ACCEPT_TIMEOUT, proto::read_msg(&mut recv))
             .await
             .map_err(|_| anyhow!("no answer to the offer"))?
-            .map_err(|e| cancelled_or_link(e))?;
+            .map_err(cancelled_or_link)?;
         let offsets = match reply {
             Msg::Done => {
                 job.moved.store(total, Ordering::Relaxed);
@@ -427,7 +427,11 @@ impl Inner {
             }
         });
         while let Some(chunk) = rx.recv().await {
-            let chunk = chunk.map_err(Stop::Fatal)?;
+            let chunk = chunk.map_err(|reason| {
+                // There will be no other attempt, so the receiver can let go.
+                let _ = send.0.reset(RESET_CANCELLED);
+                Stop::Fatal(reason)
+            })?;
             let len = chunk.len() as u64;
             if let Err(e) = send.0.write_chunk(chunk).await {
                 return Err(match e {
@@ -446,7 +450,7 @@ impl Inner {
         send.0.finish().map_err(|e| Stop::Link(e.into()))?;
         match proto::read_msg(&mut recv)
             .await
-            .map_err(|e| cancelled_or_link(e))?
+            .map_err(cancelled_or_link)?
         {
             Msg::Done => Ok(()),
             Msg::Reject { reason } => Err(Stop::Fatal(reason)),
@@ -521,12 +525,19 @@ fn cancelled_or_link(e: anyhow::Error) -> Stop {
 }
 
 /// Dropping a stream finishes it, which would look like a complete transfer.
-/// An attempt that ends early has to say so.
-struct ResetOnDrop(SendStream);
+/// An attempt that ends early has to say so, and whether the user wanted it:
+/// after a cancel the receiver discards the partial files, otherwise it keeps
+/// them for the next attempt.
+struct ResetOnDrop(SendStream, Arc<Job>);
 impl Drop for ResetOnDrop {
     fn drop(&mut self) {
+        let cancelled = self.1.cancel.is_cancelled();
         // Has no effect once the stream was finished and acknowledged.
-        let _ = self.0.reset(RESET_CANCELLED);
+        let _ = self.0.reset(if cancelled {
+            RESET_CANCELLED
+        } else {
+            proto::CLOSE_NORMAL
+        });
     }
 }
 

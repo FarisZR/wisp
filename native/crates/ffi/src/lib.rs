@@ -129,7 +129,7 @@ impl Wisp {
                 DeviceKind::Desktop => engine::DeviceKind::Desktop,
             },
             network: Network::Internet { relays: Vec::new() },
-            drop_idle_links: false,
+            resident: false,
         }))?;
         let mut events = engine.events();
         runtime.spawn(async move {
@@ -344,9 +344,9 @@ fn init_logging() {
     {
         use tracing_subscriber::prelude::*;
         let filter = if cfg!(debug_assertions) {
-            "info,wisp_engine=debug"
+            "warn,iroh=error,wisp_engine=debug"
         } else {
-            "warn,wisp_engine=info"
+            "error,wisp_engine=info"
         };
         let _ = tracing_subscriber::registry()
             .with(tracing_subscriber::EnvFilter::new(filter))

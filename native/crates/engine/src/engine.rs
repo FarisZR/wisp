@@ -10,12 +10,14 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use data_encoding::HEXLOWER;
+use futures_util::StreamExt;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, TransportAddr,
     endpoint::{
         Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream, VarInt, presets,
     },
 };
+use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -44,6 +46,8 @@ const READY_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// An interrupted transfer counts as live this long before the host may
 /// shut down and leave the rest to the queue.
 const STALL_GRACE: Duration = Duration::from_secs(75);
+const SCOUT_AFTER: Duration = Duration::from_millis(1500);
+const RELAY_WAIT: Duration = Duration::from_secs(4);
 const LINGER: Duration = Duration::from_secs(8);
 const STREAM_WINDOW: u32 = 8 * 1024 * 1024;
 
@@ -77,6 +81,7 @@ pub(crate) struct Inner {
     pairing_secret: Mutex<Option<[u8; 16]>>,
     pending: AtomicUsize,
     last_activity: Mutex<Instant>,
+    started: tokio::time::Instant,
     pub shutdown: CancellationToken,
 }
 
@@ -118,8 +123,16 @@ impl Engine {
             .await
             .context("could not open a network socket")?;
         if matches!(config.network, Network::Internet { .. }) {
-            // Finds peers on the same network without the internet.
-            match iroh_mdns_address_lookup::MdnsAddressLookup::builder().build(endpoint.id()) {
+            // Finds peers on the same network without the internet. The library
+            // would ask every 700 ms, which is far too chatty for a daemon.
+            match MdnsAddressLookup::builder()
+                .discovery_cadence(if config.resident {
+                    Duration::from_secs(120)
+                } else {
+                    Duration::from_secs(1)
+                })
+                .build(endpoint.id())
+            {
                 Ok(mdns) => endpoint.address_lookup()?.add(mdns),
                 Err(e) => warn!("local discovery is off: {e}"),
             }
@@ -145,6 +158,7 @@ impl Engine {
             pairing_secret: Default::default(),
             pending: AtomicUsize::new(0),
             last_activity: Mutex::new(Instant::now()),
+            started: tokio::time::Instant::now(),
             shutdown: CancellationToken::new(),
         });
         tokio::spawn(inner.clone().accept_loop());
@@ -251,7 +265,7 @@ impl Engine {
         .context("Could not reach the other device. Keep its code on screen and check that both devices are online")?;
         let exchange = async {
             let (mut send, mut recv) = conn.open_bi().await?;
-            let me = self.inner.device_info().await?;
+            let me = self.inner.device_info(self.inner.addr().await);
             let secret = HEXLOWER.encode(&link.secret);
             proto::write_msg(&mut send, &Msg::Pair { secret, device: me }).await?;
             proto::read_msg(&mut recv).await
@@ -500,24 +514,31 @@ impl Inner {
             .unwrap_or_else(|| clean_name(&self.config.default_name))
     }
 
-    /// Our address, once the relay is known or it is clear there is none.
+    /// Our address. A new engine gets a moment to find its relay; without the
+    /// internet there is none to wait for.
     async fn addr(&self) -> EndpointAddr {
         if matches!(self.config.network, Network::Internet { .. }) {
-            let _ = tokio::time::timeout(Duration::from_secs(4), self.endpoint.online()).await;
+            let deadline = self.started + RELAY_WAIT;
+            let _ = tokio::time::timeout_at(deadline, self.endpoint.online()).await;
         }
         compact(self.endpoint.addr())
     }
 
-    async fn device_info(&self) -> Result<DeviceInfo> {
-        let addr = self.addr().await;
+    fn device_info(&self, addr: EndpointAddr) -> DeviceInfo {
         let name = self.name();
         let wake = self.store.lock().unwrap().state.wake.clone();
-        Ok(DeviceInfo {
+        DeviceInfo {
             name,
             kind: self.config.kind,
             addr,
             wake,
-        })
+        }
+    }
+
+    /// For greetings: whatever address is known now, so that a phone that was
+    /// just woken does not wait for its relay before it can receive.
+    fn device_info_now(&self) -> DeviceInfo {
+        self.device_info(compact(self.endpoint.addr()))
     }
 
     // Peers
@@ -579,13 +600,18 @@ impl Inner {
         self.emit(Event::PeersChanged);
     }
 
-    fn update_peer(&self, id: &EndpointId, device: DeviceInfo, sent_wake: &Option<WakeTarget>) {
+    fn update_peer(&self, id: &EndpointId, mut device: DeviceInfo, sent_wake: &Option<WakeTarget>) {
         let renamed = {
             let mut store = self.store.lock().unwrap();
             let informed = store.state.wake == *sent_wake;
             let Some(peer) = store.peer_mut(id) else {
                 return;
             };
+            // It may not have found its relay yet; the last one is likely right.
+            if device.addr.relay_urls().next().is_none() {
+                let relay = peer.addr.relay_urls().next().cloned();
+                device.addr.addrs.extend(relay.map(TransportAddr::Relay));
+            }
             let name = clean_name(&device.name);
             let renamed = peer.name != name || peer.kind != device.kind;
             let changed = renamed
@@ -642,7 +668,7 @@ impl Inner {
             let offered = HEXLOWER.decode(secret.as_bytes())?;
             // Fetched first: taking the secret must be the last thing that
             // can fail, or a hiccup would burn the code on screen.
-            let me = self.device_info().await?;
+            let me = self.device_info(self.addr().await);
             {
                 let mut expected = self.pairing_secret.lock().unwrap();
                 match *expected {
@@ -700,7 +726,7 @@ impl Inner {
                             break;
                         }
                     },
-                    _ = tokio::time::sleep(IDLE_LINK / 2), if this.config.drop_idle_links => {
+                    _ = tokio::time::sleep(IDLE_LINK / 2), if this.config.resident => {
                         if this.jobs.lock().unwrap().iter().any(|j| j.peer == id && j.is_live(STALL_GRACE)) {
                             idle_since = Instant::now();
                         } else if idle_since.elapsed() > IDLE_LINK {
@@ -737,7 +763,7 @@ impl Inner {
         }
         match first {
             Msg::Hello { device } => {
-                let me = self.device_info().await?;
+                let me = self.device_info_now();
                 let sent = me.wake.clone();
                 proto::write_msg(&mut send, &Msg::Hello { device: me }).await?;
                 send.finish()?;
@@ -790,6 +816,17 @@ impl Inner {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         };
+        let scout = async {
+            if self.config.resident && matches!(self.config.network, Network::Internet { .. }) {
+                // Most of the time the address we know is right.
+                tokio::time::sleep(SCOUT_AFTER).await;
+                match self.scout(id).await {
+                    Ok(conn) => return conn,
+                    Err(e) => debug!("local search is off: {e:#}"),
+                }
+            }
+            std::future::pending().await
+        };
         let push = async {
             if wake {
                 self.push_wake(id, false, Urgency::High).await;
@@ -799,6 +836,7 @@ impl Inner {
         tokio::select! {
             conn = inbound => Ok(conn),
             conn = dial => conn,
+            conn = scout => Ok(conn),
             _ = push => unreachable!(),
             _ = tokio::time::sleep(if wake { WAKE_TIMEOUT } else { LINK_TIMEOUT }) => {
                 Err(anyhow!("not reachable"))
@@ -811,6 +849,31 @@ impl Inner {
             let store = self.store.lock().unwrap();
             store.peer(&id).ok_or(NotPaired)?.addr.clone()
         };
+        self.dial_at(addr).await
+    }
+
+    /// Asks the local network where `id` is until it answers. A daemon hardly
+    /// ever asks otherwise, so this finds a peer that got a new address while
+    /// there is no internet to look it up.
+    async fn scout(self: &Arc<Self>, id: EndpointId) -> Result<Connection> {
+        let mdns = MdnsAddressLookup::builder()
+            .advertise(false)
+            .discovery_cadence(Duration::from_secs(1))
+            .build(self.endpoint.id())?;
+        let mut found = mdns.subscribe().await;
+        while let Some(event) = found.next().await {
+            if let DiscoveryEvent::Discovered { endpoint_info, .. } = event
+                && endpoint_info.endpoint_id == id
+                && let Ok(conn) = self.dial_at(endpoint_info.to_endpoint_addr()).await
+            {
+                return Ok(conn);
+            }
+        }
+        bail!("search ended")
+    }
+
+    async fn dial_at(self: &Arc<Self>, addr: EndpointAddr) -> Result<Connection> {
+        let id = addr.id;
         let conn =
             tokio::time::timeout(DIAL_TIMEOUT, self.endpoint.connect(addr, ALPN_LINK)).await??;
         if let Err(e) = self.greet(&conn).await {
@@ -828,7 +891,7 @@ impl Inner {
     /// Swaps names, addresses and wake targets.
     async fn greet(&self, conn: &Connection) -> Result<()> {
         let work = async {
-            let me = self.device_info().await?;
+            let me = self.device_info_now();
             let sent = me.wake.clone();
             let (mut send, mut recv) = conn.open_bi().await?;
             proto::write_msg(&mut send, &Msg::Hello { device: me }).await?;
@@ -843,8 +906,8 @@ impl Inner {
     }
 
     fn greet_linked(self: &Arc<Self>) {
-        for conn in self.links.lock().unwrap().values().cloned() {
-            let this = self.clone();
+        for conn in self.links.lock().unwrap().values() {
+            let (this, conn) = (self.clone(), conn.clone());
             tokio::spawn(async move {
                 let _ = this.greet(&conn).await;
             });
