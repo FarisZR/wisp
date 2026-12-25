@@ -9,7 +9,6 @@ ExecStart=/usr/bin/wisp daemon
 Restart=on-failure
 RestartSec=2
 Slice=background.slice
-UMask=0077
 NoNewPrivileges=yes
 LockPersonality=yes
 RestrictRealtime=yes

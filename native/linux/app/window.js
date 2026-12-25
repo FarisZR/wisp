@@ -29,6 +29,10 @@ function isFinalPhase(phase) {
     return phase === 'done' || phase === 'failed' || phase === 'cancelled';
 }
 
+function devicesKey(devices) {
+    return JSON.stringify(devices.map(d => [d.id, d.name, d.kind, d.connected]));
+}
+
 function isLink(text) {
     const trimmed = text.trim();
     return (trimmed.startsWith('https://') || trimmed.startsWith('http://'))
@@ -104,6 +108,7 @@ class WispWindow extends Adw.ApplicationWindow {
         });
 
         this._devices = [];
+        this._devicesKey = null;
         this._transfers = new Map();
         this._transferOrder = [];
         this._deviceName = '';
@@ -153,9 +158,10 @@ class WispWindow extends Adw.ApplicationWindow {
             onDaemonVanished: () => {
                 this._daemonAvailable = false;
                 this._devices = [];
+                this._devicesKey = null;
                 this._transfers.clear();
                 this._transferOrder = [];
-                this._renderMainState();
+                this._syncMainStack();
             },
             onDevicesChanged: () => this._refreshDevices(),
             onTransferChanged: t => this._onTransferChanged(t),
@@ -507,7 +513,8 @@ class WispWindow extends Adw.ApplicationWindow {
         try {
             this._devices = await this._client.listDevices();
             this._daemonAvailable = true;
-            this._renderMainState();
+            if (this._syncMainStack())
+                this._rebuildDevicesGroup();
         } catch (err) {
             this._toast(cleanBusError(err));
         }
@@ -522,7 +529,8 @@ class WispWindow extends Adw.ApplicationWindow {
                 this._transfers.set(t.id, t);
                 this._transferOrder.push(t.id);
             }
-            this._renderMainState();
+            if (this._syncMainStack())
+                this._rebuildTransfersGroup();
         } catch (err) {
             this._toast(cleanBusError(err));
         }
@@ -536,14 +544,15 @@ class WispWindow extends Adw.ApplicationWindow {
         this._transfers.set(transfer.id, transfer);
         if (!known) {
             this._transferOrder.unshift(transfer.id);
-            this._renderMainState();
+            if (this._syncMainStack())
+                this._rebuildTransfersGroup();
             return;
         }
         const rowHandle = this._transferRows.get(transfer.id);
         if (rowHandle && rowHandle.phase === transfer.phase && isRunningPhase(transfer.phase)) {
             rowHandle.update(transfer);
-        } else {
-            this._renderMainState();
+        } else if (this._syncMainStack()) {
+            this._rebuildTransfersGroup();
         }
     }
 
@@ -556,23 +565,34 @@ class WispWindow extends Adw.ApplicationWindow {
         this._toast(`Paired with ${name}`);
     }
 
-    _renderMainState() {
+    _syncMainStack() {
         if (!this._daemonAvailable) {
             this._mainStack.set_visible_child_name('offline');
-            return;
+            return false;
         }
 
         if (this._devices.length === 0 && this._transferOrder.length === 0) {
             this._mainStack.set_visible_child_name('empty');
-            return;
+            return false;
         }
 
         this._mainStack.set_visible_child_name('content');
+        return true;
+    }
+
+    _renderMainState() {
+        if (!this._syncMainStack())
+            return;
         this._rebuildDevicesGroup();
         this._rebuildTransfersGroup();
     }
 
     _rebuildDevicesGroup() {
+        const key = devicesKey(this._devices);
+        if (key === this._devicesKey)
+            return;
+        this._devicesKey = key;
+
         for (const row of this._deviceRows)
             this._devicesGroup.remove(row);
         this._deviceRows = [];

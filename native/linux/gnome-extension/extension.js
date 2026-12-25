@@ -40,6 +40,10 @@ function isActivePhase(phase) {
     return phase === 'connecting' || phase === 'active';
 }
 
+function devicesKey(devices) {
+    return JSON.stringify(devices.map(d => [d.id, d.name, d.kind, d.connected]));
+}
+
 function unpackTransfer(variant) {
     const dict = variant.recursiveUnpack();
     return {
@@ -185,6 +189,9 @@ class WispQuickToggle extends QuickSettings.QuickMenuToggle {
         });
 
         this._callbacks = callbacks;
+        this._devices = [];
+        this._devicesKey = null;
+        this._runningTransfers = [];
         this._transferItems = new Map();
 
         this.connect('clicked', () => this.menu.open());
@@ -219,31 +226,48 @@ class WispQuickToggle extends QuickSettings.QuickMenuToggle {
         if (!present) {
             this.checked = false;
             this.subtitle = null;
+            this._devices = [];
+            this._devicesKey = null;
+            this._runningTransfers = [];
             this._clearTransfers();
             this._deviceSection.removeAll();
         }
     }
 
-    updateState(devices, runningTransfers) {
-        this._updateDevices(devices);
-        this._updateTransfers(runningTransfers);
+    updateDevices(devices) {
+        this._devices = devices;
+        const key = devicesKey(devices);
+        if (key !== this._devicesKey) {
+            this._devicesKey = key;
+            this._rebuildDevices(devices);
+        }
+        this._syncSubtitle();
+    }
 
-        const active = runningTransfers.find(t => isActivePhase(t.phase));
-        const running = active ?? runningTransfers[0] ?? null;
+    updateTransfers(runningTransfers) {
+        this._runningTransfers = runningTransfers;
+        this._updateTransfers(runningTransfers);
+        this._syncSubtitle();
+    }
+
+    _syncSubtitle() {
+        const active = this._runningTransfers.find(t => isActivePhase(t.phase));
+        const running = active ?? this._runningTransfers[0] ?? null;
 
         this.checked = Boolean(active);
 
         if (running) {
             this.subtitle = formatTransferSubtitle(running);
-        } else if (devices.length === 0) {
+        } else if (this._devices.length === 0) {
             this.subtitle = 'No devices';
+        } else if (this._devices.length === 1) {
+            this.subtitle = this._devices[0].name;
         } else {
-            const connected = devices.filter(d => d.connected).length;
-            this.subtitle = `${connected} connected`;
+            this.subtitle = `${this._devices.length} devices`;
         }
     }
 
-    _updateDevices(devices) {
+    _rebuildDevices(devices) {
         this._deviceSection.removeAll();
 
         if (devices.length === 0) {
@@ -498,7 +522,7 @@ export default class WispExtension extends Extension {
                     kind,
                     connected,
                 }));
-                this._syncUi();
+                this._syncDevices();
             }
         );
     }
@@ -517,7 +541,7 @@ export default class WispExtension extends Extension {
                     if (t.id && isRunningPhase(t.phase))
                         this._transfers.set(t.id, t);
                 }
-                this._syncUi();
+                this._syncTransfers();
             }
         );
     }
@@ -530,16 +554,20 @@ export default class WispExtension extends Extension {
             this._transfers.set(t.id, t);
         else
             this._transfers.delete(t.id);
-        this._syncUi();
+        this._syncTransfers();
     }
 
-    _syncUi() {
+    _syncDevices() {
+        this._indicator?.toggle?.updateDevices(this._devices);
+    }
+
+    _syncTransfers() {
         if (!this._indicator?.toggle)
             return;
         const running = Array.from(this._transfers.values());
         const hasActive = running.some(t => isActivePhase(t.phase));
         this._indicator.setTransferActive(hasActive);
-        this._indicator.toggle.updateState(this._devices, running);
+        this._indicator.toggle.updateTransfers(running);
     }
 
     _cancelTransfer(transferId) {
