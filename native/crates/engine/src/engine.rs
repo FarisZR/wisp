@@ -1015,6 +1015,7 @@ impl Inner {
         let job = Job::outgoing(id.clone(), peer, name, sources, text);
         self.add_job(job.clone());
         self.save_queue();
+        self.emit(Event::Transfer(job.snapshot()));
         tokio::spawn(self.clone().run_outgoing(job));
         Ok(id)
     }
