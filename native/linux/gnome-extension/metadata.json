@@ -1,0 +1,7 @@
+{
+  "uuid": "wisp@fariszr.github.io",
+  "name": "Wisp",
+  "description": "Send files to your paired devices from Quick Settings.",
+  "shell-version": ["48", "49", "50", "51"],
+  "url": "https://github.com/FarisZR/wisp"
+}

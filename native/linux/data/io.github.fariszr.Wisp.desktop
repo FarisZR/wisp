@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Wisp
+Comment=Send files to your paired devices
+Icon=io.github.fariszr.Wisp
+Exec=wisp-app %u
+Terminal=false
+Categories=Network;FileTransfer;GTK;
+MimeType=x-scheme-handler/wisp;
+StartupNotify=true
+StartupWMClass=io.github.fariszr.Wisp
