@@ -29,9 +29,10 @@ pub struct Config {
     pub default_name: String,
     pub kind: DeviceKind,
     pub network: Network,
-    /// Close connections that carry nothing for a while. A daemon wants this;
-    /// an app that shuts the whole engine down when idle does not need it.
-    pub drop_idle_links: bool,
+    /// The engine runs all day, as in a daemon: it lets idle connections go
+    /// and asks around on the local network rarely, though it still answers
+    /// at once. An app that starts an engine only when needed says `false`.
+    pub resident: bool,
 }
 
 pub enum Network {
