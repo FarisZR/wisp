@@ -1,65 +1,37 @@
-# AGENTS.md
+# Wisp, native clients
 
-Instructions for Codex and other coding agents working in this repository.
+Send files between your own paired devices. The rules that shape everything:
 
-## Project Summary
+- **Idle costs nothing.** On Android no process, service, socket or timer runs
+  while nothing is being transferred. A paired device wakes the phone with a
+  Web Push message sent straight to its push service. On Linux one small
+  daemon keeps one connection to a relay.
+- **Pair once, then never ask.** Paired devices are trusted. Files arrive
+  without a prompt and a tap on a device sends at once.
+- **Nothing is lost.** Every transfer resumes where it stopped, and one for an
+  unreachable device waits in a queue that survives restarts.
+- **No server of ours.** Pairing is a QR code or link, addresses come from
+  iroh's discovery, wake-ups go through the platform's push service.
 
-- `wisp` is a minimal file transfer tool built on `iroh`.
-- The main binaries are `wisp` and `wisp-server`.
-- Keep the implementation lightweight and easy to follow.
+## Layout
 
-## Repository Layout
+- `crates/engine`: everything about devices and transfers. No UI, no platform.
+- `crates/ffi`: the engine for Kotlin through UniFFI. `android/native.sh`
+  builds it and generates `io.github.fariszr.wisp.engine`.
+- `crates/wisp`: Linux daemon and command line. `src/bus.rs` is the D-Bus
+  contract that the desktop pieces use.
+- `android`: Kotlin and Jetpack Compose app.
+- `linux`: GNOME Shell extension, file manager menu, app window, packaging.
 
-- `Cargo.toml`, `Cargo.lock`: root Rust workspace for the core CLI/server crates
-- `README.md`: project entryway and high-level overview
-- `Makefile`: local development and testing helpers
-- `crates/core/`: shared transfer, discovery, rendezvous, LAN, and filesystem-planning logic
-- `crates/app/`: application layer for send/receive flows and receiver tests
-- `crates/cli/`: `wisp` CLI binary and supporting library code
-- `crates/server/`: `wisp-server` rendezvous binary and supporting library code
-- `crates/trimui/`: `wisp-trimui` receive-only handheld app for the TrimUI Brick Pro (TG4040); draws to the Linux framebuffer and reads evdev directly, no SDL2
-- `downloads/`: local output directory used in manual testing.
+## Style
 
-- `flutter/`: Flutter app and Rust-bridge workspace
-- `flutter/lib/`: Dart app code, state management, shell UI, and generated FRB bindings
-- `flutter/rust/`: Rust-side Flutter bridge crate and API surface
-- `flutter/rust_builder/`: native build glue and Cargokit tooling
-- `flutter/android/`, `flutter/ios/`, `flutter/macos/`, `flutter/windows/`, `flutter/linux/`, `flutter/web/`: platform targets and generated native project files
-- `flutter/test/`, `flutter/integration_test/`, `flutter/test_driver/`: Flutter test suites
-- `flutter/README.md`: Flutter app setup and bridge notes
+- Small and plain. No abstraction without a second user, no dependency for
+  what a few lines do. Comments say why, not what.
+- User-facing text is short, concrete, in sentence case, without jargon:
+  "Waiting for Tablet", not "Peer unreachable".
+- Commits follow Conventional Commits with short messages.
 
-## Working Agreement
+## Checks
 
-- Prefer small, focused changes over broad refactors.
-- Preserve the existing CLI behavior unless the task explicitly asks for a change.
-- Follow the current code style and keep dependencies minimal.
-- When creating commits, use conventional commit format with short messages, such as `fix: handle empty code`.
-
-## Branching
-
-- Follow git-flow branch naming conventions when creating new branches.
-- Use `feature/<topic>` for new work, `fix/<topic>` for bug fixes, `hotfix/<topic>` for urgent production fixes, and `release/<version>` for release prep.
-- Keep branch names short, lowercase, and kebab-cased, for example `feature/lan-discovery`.
-- Prefer branching from the active integration branch for feature and fix work, and from the release branch for hotfix work.
-
-## Commands
-
-- Makefile overview: `make help`
-- `make server`: start `wisp-server` on `127.0.0.1:8787` for end-to-end pairing tests
-- `make receive`: start a receiver and write incoming files to `downloads/`
-- `make send-file`: send a single file through the short-code transfer flow
-- `make send-dir`: send a directory and verify recursive transfer behavior
-- `make send-nearby`: test LAN discovery and mDNS-based sender selection
-- Build: `cargo check`
-- Test: `cargo test`
-- Format: `cargo fmt`
-- Run server directly: `cargo run --bin wisp-server -- serve --listen 127.0.0.1:8787`
-- Send file directly: `WISP_RENDEZVOUS_URL=http://127.0.0.1:8787 cargo run -- send -c <CODE> sample.txt`
-- Receive file directly: `WISP_RENDEZVOUS_URL=http://127.0.0.1:8787 cargo run -- receive <CODE> --out downloads`
-- Send on LAN directly: `cargo run -- send --nearby sample.txt`
-
-## When Making Changes
-
-- Update `README.md` if the user-facing workflow changes.
-- Add or update tests when behavior changes.
-- Call out any assumptions if the repo does not make them obvious.
+- `cargo test --workspace`, `cargo clippy --workspace --all-targets`,
+  `cargo fmt --check`

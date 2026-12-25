@@ -1,1 +1,0 @@
-Send files device to device — no cloud, no account, end-to-end encrypted.
