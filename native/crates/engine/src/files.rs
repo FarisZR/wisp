@@ -259,7 +259,8 @@ fn free_name(dir: &Path, name: &str, is_dir: bool) -> PathBuf {
 
 /// Drops downloads whose sender never came back.
 pub fn clean_partials(download_dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(download_dir.join(PARTIAL_DIR)) else {
+    let dir = download_dir.join(PARTIAL_DIR);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
     };
     for entry in entries.flatten() {
@@ -273,6 +274,7 @@ pub fn clean_partials(download_dir: &Path) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
+    let _ = std::fs::remove_dir(dir);
 }
 
 /// Free bytes on the filesystem holding `dir`, if the platform says.

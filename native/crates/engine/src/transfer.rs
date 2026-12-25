@@ -185,9 +185,28 @@ impl Job {
 
     /// Ends whatever attempt is running and starts a new one.
     fn next_attempt(&self) -> CancellationToken {
-        let token = self.cancel.child_token();
+        let token = CancellationToken::new();
         std::mem::replace(&mut *self.attempt.lock().unwrap(), token.clone()).cancel();
         token
+    }
+
+    /// Finishes cancelling a waiting incoming job that has no active attempt.
+    pub fn try_cancel_idle(&self, inner: &Inner) -> bool {
+        if self.outgoing {
+            return false;
+        }
+        let Ok(_guard) = self.running.try_lock() else {
+            return false;
+        };
+        let mut info = self.info.lock().unwrap();
+        if info.phase.is_final() {
+            return false;
+        }
+        info.phase = Phase::Cancelled;
+        drop(info);
+        inner.touch();
+        inner.emit(Event::Transfer(self.snapshot()));
+        true
     }
 
     /// The part that must survive a restart, if this job still has work.
@@ -300,17 +319,25 @@ impl Inner {
     pub async fn run_outgoing(self: Arc<Self>, job: Arc<Job>) {
         let mut failures = 0;
         loop {
+            if job.cancel.is_cancelled() {
+                job.update(&self, |t| t.phase = Phase::Cancelled);
+                break;
+            }
             job.set_phase(&self, Phase::Connecting);
             let before = job.moved.load(Ordering::Relaxed);
             let stop = tokio::select! {
-                r = self.attempt(&job) => r.err(),
+                biased;
                 _ = job.cancel.cancelled() => Some(Stop::Cancelled),
                 _ = self.shutdown.cancelled() => return,
+                r = self.attempt(&job) => r.err(),
             };
             match stop {
                 None => job.update(&self, |t| t.phase = Phase::Done),
                 Some(Stop::Cancelled) => job.update(&self, |t| t.phase = Phase::Cancelled),
                 Some(Stop::Fatal(error)) => job.fail(&self, error),
+                Some(Stop::Link(_)) if job.cancel.is_cancelled() => {
+                    job.update(&self, |t| t.phase = Phase::Cancelled);
+                }
                 Some(Stop::Link(e)) => {
                     debug!(id = job.id, "attempt failed: {e:#}");
                     failures = if job.moved.load(Ordering::Relaxed) > before {
@@ -321,13 +348,14 @@ impl Inner {
                     job.set_phase(&self, Phase::Waiting);
                     let pause = BACKOFF_SECS[failures.min(BACKOFF_SECS.len() - 1)];
                     tokio::select! {
+                        biased;
+                        _ = job.cancel.cancelled() => {}
+                        _ = self.shutdown.cancelled() => return,
                         _ = tokio::time::sleep(Duration::from_secs(pause)) => {}
                         _ = self.until_linked(job.peer) => {
                             // A live link that just failed us needs a moment.
                             tokio::time::sleep(Duration::from_millis(300)).await;
                         }
-                        _ = job.cancel.cancelled() => {}
-                        _ = self.shutdown.cancelled() => return,
                     }
                     continue;
                 }
@@ -631,9 +659,20 @@ impl Inner {
         if self.store.lock().unwrap().state.completed.contains(&key) {
             return reply(&mut send, &Msg::Done).await;
         }
+        if job.cancel.is_cancelled() {
+            let _ = recv.stop(RESET_CANCELLED);
+            let _ = send.reset(RESET_CANCELLED);
+            let _ = std::fs::remove_dir_all(files::partial_dir(&self.config.download_dir, &key));
+            let _ = std::fs::remove_dir(self.config.download_dir.join(files::PARTIAL_DIR));
+            job.set_phase(self, Phase::Cancelled);
+            return Ok(());
+        }
 
         let work = self.receive_files(conn, &job, &key, &offer, &attempt, &mut send, &mut recv);
-        let result = work.await;
+        let result = match work.await {
+            Err(Stop::Link(_)) if job.cancel.is_cancelled() => Err(Stop::Cancelled),
+            other => other,
+        };
         match result {
             Ok(saved) => {
                 {
@@ -654,6 +693,7 @@ impl Inner {
                 let _ = send.reset(RESET_CANCELLED);
                 let _ =
                     std::fs::remove_dir_all(files::partial_dir(&self.config.download_dir, &key));
+                let _ = std::fs::remove_dir(self.config.download_dir.join(files::PARTIAL_DIR));
                 job.cancel.cancel();
                 job.update(self, |t| t.phase = Phase::Cancelled);
                 Ok(())
@@ -770,10 +810,11 @@ impl Inner {
             Ok(())
         };
         let read = tokio::select! {
-            r = read => r,
+            biased;
             _ = job.cancel.cancelled() => Err(Stop::Cancelled),
-            _ = attempt.cancelled() => Err(Stop::Link(anyhow!("replaced by a newer attempt"))),
             _ = self.shutdown.cancelled() => Err(Stop::Link(anyhow!("shutting down"))),
+            _ = attempt.cancelled() => Err(Stop::Link(anyhow!("replaced by a newer attempt"))),
+            r = read => r,
         };
         drop(tx);
         let written = writer.await.context("writer stopped").map_err(Stop::Link)?;

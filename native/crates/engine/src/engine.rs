@@ -326,9 +326,20 @@ impl Engine {
     }
 
     pub fn cancel(&self, transfer: &str) {
-        for job in self.inner.jobs.lock().unwrap().iter() {
+        let jobs = self.inner.jobs.lock().unwrap().clone();
+        for job in jobs {
             if job.id == transfer {
                 job.cancel.cancel();
+                if job.try_cancel_idle(&self.inner) {
+                    let key = format!("{}-{}", job.peer.fmt_short(), job.id);
+                    let _ = std::fs::remove_dir_all(files::partial_dir(
+                        &self.inner.config.download_dir,
+                        &key,
+                    ));
+                    let _ = std::fs::remove_dir(
+                        self.inner.config.download_dir.join(files::PARTIAL_DIR),
+                    );
+                }
             }
         }
     }
