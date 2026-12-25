@@ -67,7 +67,7 @@ async fn start(name: &str, home: &Path) -> Engine {
         default_name: name.into(),
         kind: DeviceKind::Laptop,
         network: Network::Local,
-        drop_idle_links: true,
+        resident: true,
     })
     .await
     .unwrap()
@@ -159,6 +159,26 @@ async fn resumes_after_the_receiver_restarts() {
         .await;
     assert!(std::fs::read(b.received("film.mkv")).unwrap() == data);
     assert!(!b.received(".wisp-partial").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resumes_after_the_sender_restarts() {
+    let (mut a, b) = paired().await;
+    let data = noise(300_000_000);
+    let path = a.file("film.mkv", &data);
+    a.engine.send_paths(b.engine.id(), &[path]).unwrap();
+    b.until("halfway", |t| t.bytes_done > 20_000_000).await;
+    a.restart("Ana").await;
+    // The receiver kept what it had: the first thing it reports is not zero.
+    let resumed = b
+        .until("resumed", |t| {
+            t.phase == Phase::Active || t.phase == Phase::Done
+        })
+        .await;
+    assert!(resumed.bytes_done > 10_000_000, "{resumed:?}");
+    b.until("finished", |t| t.phase == Phase::Done).await;
+    assert_eq!(b.engine.transfers().len(), 1);
+    assert!(std::fs::read(b.received("film.mkv")).unwrap() == data);
 }
 
 fn walk_size(dir: &Path) -> u64 {

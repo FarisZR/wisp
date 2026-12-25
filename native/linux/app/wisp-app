@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+SELF=$(readlink -f "$0")
+DIR=$(dirname "$SELF")
+
+if [ -f "$DIR/main.js" ]; then
+    APP_DIR="$DIR"
+elif [ -f "$DIR/../share/wisp-app/main.js" ]; then
+    APP_DIR="$DIR/../share/wisp-app"
+else
+    APP_DIR="/usr/share/wisp-app"
+fi
+
+exec gjs -m "$APP_DIR/main.js" "$@"

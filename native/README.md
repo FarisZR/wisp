@@ -1,0 +1,64 @@
+# Wisp, native clients
+
+Send files between your own devices. Pair once with a QR code; from then on a
+photo is two taps away from your tablet, and a file is a right-click away from
+your phone. It works on the same Wi-Fi, across networks and on mobile data.
+
+## Principles
+
+**Idle costs nothing.** On Android, nothing runs while nothing is being sent:
+no service, no socket, no timer. When a paired device has something for the
+phone, it wakes it with an encrypted push message, the phone dials back,
+receives, and goes away again. On Linux a small daemon waits with one open
+connection (about 27 MB of memory and 0.03% of one core).
+
+**No server of ours.** The push goes from your laptop straight to the push
+service the phone already uses: Google's, or any
+[UnifiedPush](https://unifiedpush.org) provider such as ntfy on phones without
+Google services. Each phone creates its own key for this and gives it only to
+its paired devices. Connections are direct whenever the networks allow it, and
+otherwise go through a relay that sees only encrypted data.
+
+**Nothing is lost.** An interrupted transfer continues where it stopped, even
+after a restart. If the other device is off, the files wait and go out when it
+is back.
+
+## Install on Linux
+
+```sh
+cd native
+./linux/install.sh          # builds and installs into ~/.local
+wisp pair                   # shows a QR code
+```
+
+This sets up the background service, the Wisp window, the GNOME Shell
+extension and the "Send to" entry in Files. Everything also works from a
+terminal: `wisp send photo.jpg`, `wisp text "hello"`, `wisp devices`.
+`./linux/install.sh --uninstall` removes it.
+
+## Build for Android
+
+Needs the Android SDK with an NDK, JDK 21, and Rust with the Android targets:
+
+```sh
+rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+cd native/android
+./gradlew assembleRelease
+```
+
+## Good to know
+
+- Paired devices are trusted: files arrive without asking. Pair only your own.
+- Relays and address lookup are the public ones run by the
+  [iroh](https://www.iroh.computer) project. To use your own relay on Linux,
+  set `WISP_RELAY` for the service.
+- To wake a phone, the push service has to be reachable. On a network without
+  internet, open Wisp on the receiving phone first.
+- Not compatible with the original Wisp apps. The transfer protocol is new.
+
+## Where things are
+
+See [AGENTS.md](AGENTS.md).
+
+Based on [Wisp](https://github.com/vigov5/wisp) by Nguyen Anh Tien and
+[Drift](https://github.com/vsamarth/drift) by Samarth Verma, MIT licensed.

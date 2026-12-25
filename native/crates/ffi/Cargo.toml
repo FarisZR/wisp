@@ -23,7 +23,6 @@ anyhow.workspace = true
 thiserror = "2"
 tokio.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
 uniffi = "0.33"
 wisp-engine.workspace = true
 
@@ -31,3 +30,4 @@ wisp-engine.workspace = true
 jni = "0.21"
 ndk-context = "0.1"
 paranoid-android = { version = "0.2", default-features = false }
+tracing-subscriber.workspace = true

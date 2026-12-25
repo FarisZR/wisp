@@ -37,7 +37,7 @@ pub async fn run() -> Result<()> {
         default_name: system::device_name(),
         kind: system::device_kind(),
         network: Network::Internet { relays },
-        drop_idle_links: true,
+        resident: true,
     })
     .await?;
     let bus = connection::Builder::session()

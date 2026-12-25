@@ -4537,6 +4537,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "data-encoding",
+ "futures-util",
  "iroh",
  "iroh-mdns-address-lookup",
  "p256",

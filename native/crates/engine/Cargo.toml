@@ -10,6 +10,7 @@ repository.workspace = true
 anyhow.workspace = true
 bytes = "1"
 data-encoding = "2"
+futures-util = { version = "0.3", default-features = false }
 iroh.workspace = true
 iroh-mdns-address-lookup = "0.6"
 postcard = { version = "1", default-features = false, features = ["alloc"] }
