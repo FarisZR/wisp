@@ -10,12 +10,14 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use data_encoding::HEXLOWER;
+use futures_util::StreamExt;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, TransportAddr,
     endpoint::{
         Connection, ConnectionError, QuicTransportConfig, RecvStream, SendStream, VarInt, presets,
     },
 };
+use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -44,6 +46,7 @@ const READY_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// An interrupted transfer counts as live this long before the host may
 /// shut down and leave the rest to the queue.
 const STALL_GRACE: Duration = Duration::from_secs(75);
+const SCOUT_AFTER: Duration = Duration::from_millis(1500);
 const RELAY_WAIT: Duration = Duration::from_secs(4);
 const LINGER: Duration = Duration::from_secs(8);
 const STREAM_WINDOW: u32 = 8 * 1024 * 1024;
@@ -122,7 +125,7 @@ impl Engine {
         if matches!(config.network, Network::Internet { .. }) {
             // Finds peers on the same network without the internet. The library
             // would ask every 700 ms, which is far too chatty for a daemon.
-            match iroh_mdns_address_lookup::MdnsAddressLookup::builder()
+            match MdnsAddressLookup::builder()
                 .discovery_cadence(if config.resident {
                     Duration::from_secs(120)
                 } else {
@@ -813,6 +816,17 @@ impl Inner {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
         };
+        let scout = async {
+            if self.config.resident && matches!(self.config.network, Network::Internet { .. }) {
+                // Most of the time the address we know is right.
+                tokio::time::sleep(SCOUT_AFTER).await;
+                match self.scout(id).await {
+                    Ok(conn) => return conn,
+                    Err(e) => debug!("local search is off: {e:#}"),
+                }
+            }
+            std::future::pending().await
+        };
         let push = async {
             if wake {
                 self.push_wake(id, false, Urgency::High).await;
@@ -822,6 +836,7 @@ impl Inner {
         tokio::select! {
             conn = inbound => Ok(conn),
             conn = dial => conn,
+            conn = scout => Ok(conn),
             _ = push => unreachable!(),
             _ = tokio::time::sleep(if wake { WAKE_TIMEOUT } else { LINK_TIMEOUT }) => {
                 Err(anyhow!("not reachable"))
@@ -834,6 +849,31 @@ impl Inner {
             let store = self.store.lock().unwrap();
             store.peer(&id).ok_or(NotPaired)?.addr.clone()
         };
+        self.dial_at(addr).await
+    }
+
+    /// Asks the local network where `id` is until it answers. A daemon hardly
+    /// ever asks otherwise, so this finds a peer that got a new address while
+    /// there is no internet to look it up.
+    async fn scout(self: &Arc<Self>, id: EndpointId) -> Result<Connection> {
+        let mdns = MdnsAddressLookup::builder()
+            .advertise(false)
+            .discovery_cadence(Duration::from_secs(1))
+            .build(self.endpoint.id())?;
+        let mut found = mdns.subscribe().await;
+        while let Some(event) = found.next().await {
+            if let DiscoveryEvent::Discovered { endpoint_info, .. } = event
+                && endpoint_info.endpoint_id == id
+                && let Ok(conn) = self.dial_at(endpoint_info.to_endpoint_addr()).await
+            {
+                return Ok(conn);
+            }
+        }
+        bail!("search ended")
+    }
+
+    async fn dial_at(self: &Arc<Self>, addr: EndpointAddr) -> Result<Connection> {
+        let id = addr.id;
         let conn =
             tokio::time::timeout(DIAL_TIMEOUT, self.endpoint.connect(addr, ALPN_LINK)).await??;
         if let Err(e) = self.greet(&conn).await {
