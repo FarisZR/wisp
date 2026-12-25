@@ -182,6 +182,7 @@ class Core(context: Context) {
         publishDevices(currentDevices)
         _transfers.value = currentTransfers
         _name.value = currentName
+        prunePartialMediaStore()
         instance
     }
 
@@ -280,23 +281,42 @@ class Core(context: Context) {
             }
             Phase.CANCELLED -> {
                 Notifications.cancelWaiting(appContext, transfer.id)
+                if (transfer.incoming) {
+                    prunePartialMediaStore()
+                }
             }
             else -> Unit
         }
     }
 
     private fun scanSavedPaths(saved: List<String>) {
-        val files = ArrayList<String>()
+        val paths = ArrayList<String>()
         fun collect(file: File) {
             if (file.isDirectory) {
                 file.listFiles()?.forEach(::collect)
             } else if (file.exists()) {
-                files.add(file.absolutePath)
+                paths.add(file.absolutePath)
             }
         }
         saved.forEach { collect(File(it)) }
-        if (files.isNotEmpty()) {
-            MediaScannerConnection.scanFile(appContext, files.toTypedArray(), null, null)
+        val partialDir = File(downloadDir(), ".wisp-partial")
+        if (!partialDir.exists()) {
+            paths.add(partialDir.absolutePath)
+        }
+        if (paths.isNotEmpty()) {
+            MediaScannerConnection.scanFile(appContext, paths.toTypedArray(), null, null)
+        }
+    }
+
+    private fun prunePartialMediaStore() {
+        val partialDir = File(downloadDir(), ".wisp-partial")
+        if (!partialDir.exists()) {
+            MediaScannerConnection.scanFile(
+                appContext,
+                arrayOf(partialDir.absolutePath),
+                null,
+                null,
+            )
         }
     }
 
