@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.fariszr.Wisp</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Wisp</name>
+  <summary>Send files to your paired devices</summary>
+  <description>
+    <p>Wisp sends files, folders, and text between your paired devices without prompts or accounts.</p>
+    <p>Pair each device once with a QR code or link. Transfers resume where they stopped and wait in a queue when the other device is offline.</p>
+  </description>
+  <developer id="io.github.fariszr">
+    <name>FarisZR</name>
+  </developer>
+  <url type="homepage">https://github.com/FarisZR/wisp</url>
+  <url type="bugtracker">https://github.com/FarisZR/wisp/issues</url>
+  <launchable type="desktop-id">io.github.fariszr.Wisp.desktop</launchable>
+  <provides>
+    <binary>wisp</binary>
+    <binary>wisp-app</binary>
+    <dbus type="user">io.github.fariszr.Wisp</dbus>
+  </provides>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+    <control>touch</control>
+  </supports>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-25"/>
+  </releases>
+</component>
