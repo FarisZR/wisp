@@ -34,6 +34,8 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 /// link is dead even if QUIC has not noticed yet.
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(8);
 /// Room left on the receiver's disk.
+/// How long a link from earlier gets to answer before we make a new one.
+const OLD_LINK_TIMEOUT: Duration = Duration::from_secs(2);
 const SPACE_MARGIN: u64 = 64 * 1024 * 1024;
 const BACKOFF_SECS: [u64; 8] = [1, 2, 5, 15, 30, 60, 120, 300];
 
@@ -340,6 +342,18 @@ impl Inner {
     }
 
     async fn attempt(self: &Arc<Self>, job: &Arc<Job>) -> Result<(), Stop> {
+        // A phone that was killed or left the network never says goodbye, so
+        // a link from earlier may be dead. Find out quickly and start over.
+        if let Some(conn) = self.live(&job.peer) {
+            let result = tokio::select! {
+                r = self.attempt_on(&conn, job, OLD_LINK_TIMEOUT) => r,
+                _ = self.replaced(&conn) => Err(Stop::Link(anyhow!("replaced"))),
+            };
+            match result {
+                Err(Stop::Link(e)) => debug!(id = job.id, "old link failed: {e:#}"),
+                result => return result,
+            }
+        }
         let conn = self.link(job.peer, true).await.map_err(|e| {
             if e.is::<NotPaired>() {
                 not_paired(job)
@@ -347,17 +361,31 @@ impl Inner {
                 Stop::Link(e)
             }
         })?;
-        let result = self.send_over(&conn, job).await;
+        self.attempt_on(&conn, job, ACCEPT_TIMEOUT).await
+    }
+
+    async fn attempt_on(
+        self: &Arc<Self>,
+        conn: &Connection,
+        job: &Arc<Job>,
+        patience: Duration,
+    ) -> Result<(), Stop> {
+        let result = self.send_over(conn, job, patience).await;
         if matches!(result, Err(Stop::Link(_))) {
-            if is_not_paired(&conn) {
+            if is_not_paired(conn) {
                 return Err(not_paired(job));
             }
-            self.drop_link(&conn);
+            self.drop_link(conn);
         }
         result
     }
 
-    async fn send_over(self: &Arc<Self>, conn: &Connection, job: &Arc<Job>) -> Result<(), Stop> {
+    async fn send_over(
+        self: &Arc<Self>,
+        conn: &Connection,
+        job: &Arc<Job>,
+        patience: Duration,
+    ) -> Result<(), Stop> {
         let sources = job.sources.lock().unwrap().clone();
         let mut offered = Vec::with_capacity(sources.len());
         for source in sources.iter() {
@@ -387,7 +415,7 @@ impl Inner {
         let (send, mut recv) = conn.open_bi().await.map_err(anyhow::Error::from)?;
         let mut send = ResetOnDrop(send, job.clone());
         proto::write_msg(&mut send.0, &Msg::Offer(offer)).await?;
-        let reply = tokio::time::timeout(ACCEPT_TIMEOUT, proto::read_msg(&mut recv))
+        let reply = tokio::time::timeout(patience, proto::read_msg(&mut recv))
             .await
             .map_err(|_| anyhow!("no answer to the offer"))?
             .map_err(cancelled_or_link)?;

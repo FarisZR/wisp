@@ -139,7 +139,8 @@ impl Engine {
         }
         let http = reqwest::Client::builder()
             .tls_backend_preconfigured(endpoint.tls_config().clone())
-            .timeout(Duration::from_secs(20))
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(8))
             .build()?;
 
         let queue = std::mem::take(&mut store.state.queue);
@@ -686,7 +687,7 @@ impl Inner {
         Ok(())
     }
 
-    fn live(&self, id: &EndpointId) -> Option<Connection> {
+    pub fn live(&self, id: &EndpointId) -> Option<Connection> {
         self.links
             .lock()
             .unwrap()
@@ -829,7 +830,12 @@ impl Inner {
         };
         let push = async {
             if wake {
-                self.push_wake(id, false, Urgency::High).await;
+                for pause in [1, 3, 9] {
+                    if self.push_wake(id, false, Urgency::High).await {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_secs(pause)).await;
+                }
             }
             std::future::pending::<()>().await
         };
@@ -924,7 +930,8 @@ impl Inner {
         });
     }
 
-    async fn push_wake(&self, id: EndpointId, ready: bool, urgency: Urgency) {
+    /// Returns false when it is worth trying again soon.
+    async fn push_wake(&self, id: EndpointId, ready: bool, urgency: Urgency) -> bool {
         let Some(target) = self
             .store
             .lock()
@@ -932,13 +939,13 @@ impl Inner {
             .peer(&id)
             .and_then(|p| p.wake.clone())
         else {
-            return;
+            return true;
         };
         if !ready {
             let mut wakes = self.wakes.lock().unwrap();
             let now = Instant::now();
             let next = match wakes.get(&id) {
-                Some((at, gap)) if now.duration_since(*at) < *gap => return,
+                Some((at, gap)) if now.duration_since(*at) < *gap => return true,
                 Some((_, gap)) => (*gap * 4).min(WAKE_REPEAT_MAX),
                 None => WAKE_REPEAT_MIN,
             };
@@ -963,9 +970,13 @@ impl Inner {
             }
             Err(e) => {
                 warn!(peer = %id.fmt_short(), "wake-up failed: {e:#}");
-                self.wakes.lock().unwrap().remove(&id);
+                if !ready {
+                    self.wakes.lock().unwrap().remove(&id);
+                }
+                return false;
             }
         }
+        true
     }
 
     /// Resolves when `id` connects, for transfers that wait for it.
@@ -982,6 +993,23 @@ impl Inner {
             }
         }
         std::future::pending().await
+    }
+
+    /// Resolves when the peer has made a newer link than `conn`.
+    pub async fn replaced(&self, conn: &Connection) {
+        let id = conn.remote_id();
+        let mut linked = self.linked.subscribe();
+        loop {
+            if self
+                .live(&id)
+                .is_some_and(|c| c.stable_id() != conn.stable_id())
+            {
+                return;
+            }
+            if let Err(broadcast::error::RecvError::Closed) = linked.recv().await {
+                std::future::pending().await
+            }
+        }
     }
 
     pub fn drop_link(&self, conn: &Connection) {

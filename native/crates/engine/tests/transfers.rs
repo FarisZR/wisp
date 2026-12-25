@@ -181,6 +181,54 @@ async fn resumes_after_the_sender_restarts() {
     assert!(std::fs::read(b.received("film.mkv")).unwrap() == data);
 }
 
+#[test]
+fn notices_a_receiver_that_vanished() {
+    let runtime = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let (sender, receiver) = (runtime(), runtime());
+    let home = tempfile::tempdir().unwrap();
+    let a = sender.block_on(Device::new("Ana"));
+    let b = receiver.block_on(start("Ben", home.path()));
+    let link = sender.block_on(a.engine.start_pairing()).unwrap();
+    receiver.block_on(async {
+        b.pair(&link).await.unwrap();
+        b.send_text(a.engine.id(), "hello".into()).unwrap();
+        a.until("linked", |t| t.phase == Phase::Done).await;
+    });
+    // Like a killed app: nothing is closed and nobody is told.
+    receiver.shutdown_background();
+    std::mem::forget(b);
+
+    sender.block_on(async {
+        assert!(a.engine.peers()[0].connected);
+        let peer = a.engine.peers()[0].id;
+        a.engine.send_text(peer, "still there?".into()).unwrap();
+        let sent = Instant::now();
+        while a.engine.peers()[0].connected {
+            assert!(
+                sent.elapsed() < Duration::from_secs(4),
+                "trusts a dead link"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let b = start("Ben", home.path()).await;
+        b.probe();
+        a.until("delivered", |t| {
+            t.direction == Direction::Send && t.phase == Phase::Done
+        })
+        .await;
+        assert!(
+            sent.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            sent.elapsed()
+        );
+    });
+}
+
 fn walk_size(dir: &Path) -> u64 {
     std::fs::read_dir(dir)
         .unwrap()
