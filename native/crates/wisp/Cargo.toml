@@ -1,0 +1,20 @@
+[package]
+name = "wisp"
+description = "Send files to your paired devices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+qrcode = { version = "0.15", default-features = false }
+tokio = { workspace = true, features = ["signal"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wisp-engine.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+futures-util = { version = "0.3", default-features = false }
+zbus = { version = "6", default-features = false, features = ["proxy", "service", "tokio"] }
