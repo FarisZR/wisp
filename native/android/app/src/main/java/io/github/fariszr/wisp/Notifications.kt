@@ -309,6 +309,25 @@ object Notifications {
         notifySafe(context, id, builder.build())
     }
 
+    fun showSendFailed(context: Context, deviceName: String?, error: String) {
+        if (!canPost(context)) return
+        val title = if (!deviceName.isNullOrBlank()) {
+            "Could not send to $deviceName"
+        } else {
+            "Could not send"
+        }
+        val message = error.takeIf { it.isNotBlank() } ?: "Transfer failed"
+        val id = resultNotificationId("send-fail:$title:$message")
+        val builder = NotificationCompat.Builder(context, CHANNEL_RECEIVED)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(title)
+            .setContentText(message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+            .setAutoCancel(true)
+            .setContentIntent(openAppPendingIntent(context))
+        notifySafe(context, id, builder.build())
+    }
+
     fun itemSummary(transfer: Transfer): String {
         val text = transfer.text
         if (text != null && transfer.fileCount == 0u) {

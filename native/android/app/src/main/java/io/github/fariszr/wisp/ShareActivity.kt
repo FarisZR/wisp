@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -31,13 +32,17 @@ import io.github.fariszr.wisp.ui.WispTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
+
+private const val SHARE_TAG = "ShareActivity"
 
 class ShareActivity : ComponentActivity() {
-    private var lease: Core.Lease? = null
+    private val sendStarted = AtomicBoolean(false)
 
     private data class Payload(
         val uris: List<Uri>,
         val text: String?,
+        val rejectedUnsafeUri: Boolean,
     ) {
         val summary: String
             get() = when {
@@ -56,59 +61,77 @@ class ShareActivity : ComponentActivity() {
             finish()
             return
         }
-
-        val shortcutId = intent.getStringExtra(Intent.EXTRA_SHORTCUT_ID)
-        if (!shortcutId.isNullOrBlank()) {
-            sendImmediate(shortcutId, wispCore.cachedDeviceName(shortcutId), payload)
+        if (payload.rejectedUnsafeUri && payload.uris.isEmpty()) {
+            Toast.makeText(this, "Cannot share this file", Toast.LENGTH_SHORT).show()
+            Notifications.showSendFailed(this, null, "Cannot share files from this location")
+            finish()
+            return
+        }
+        if (payload.uris.isEmpty() && payload.text.isNullOrEmpty()) {
+            finish()
             return
         }
 
-        lease = wispCore.acquire("ShareActivity")
+        // Read the persisted device list immediately without starting the engine.
+        val devices = wispCore.cachedDevices()
+        val shortcutId = intent.getStringExtra(Intent.EXTRA_SHORTCUT_ID)
+        if (!shortcutId.isNullOrBlank()) {
+            val targetName = devices.firstOrNull { it.id == shortcutId }?.name
+                ?: wispCore.cachedDeviceName(shortcutId)
+            sendToDevice(shortcutId, targetName, payload)
+            return
+        }
+
+        when {
+            devices.size == 1 -> {
+                val only = devices.first()
+                sendToDevice(only.id, only.name, payload)
+            }
+            devices.isEmpty() -> {
+                launchPairingWithPayload(payload)
+                finish()
+            }
+            else -> {
+                showPickerSheet(devices, payload)
+            }
+        }
+    }
+
+    private fun sendToDevice(deviceId: String, deviceName: String, payload: Payload) {
+        if (!sendStarted.compareAndSet(false, true)) return
+        if (payload.uris.isEmpty()) {
+            val text = payload.text
+            if (!text.isNullOrEmpty()) {
+                wispCore.sendText(deviceId, text, deviceName)
+                Toast.makeText(this, "Sending to $deviceName", Toast.LENGTH_SHORT).show()
+            }
+            finish()
+            return
+        }
+
+        // Open streams off the main thread while keeping this activity alive so temporary
+        // URI permissions stay granted until descriptors are detached.
         lifecycleScope.launch {
-            val devices = runCatching {
-                wispCore.withEngine("share-devices") { it.devices() }
-            }.getOrDefault(emptyList())
-
-            when {
-                devices.size == 1 -> {
-                    val only = devices.first()
-                    sendImmediate(only.id, only.name, payload)
-                }
-                devices.isEmpty() -> {
-                    launchPairingWithPayload(payload)
-                    finish()
-                }
-                else -> {
-                    showPickerSheet(devices, payload)
-                }
+            val result = withContext(Dispatchers.IO) {
+                runCatching { Core.openFilesFromUris(this@ShareActivity, payload.uris) }
             }
-        }
-    }
-
-    override fun onDestroy() {
-        lease?.close()
-        lease = null
-        super.onDestroy()
-    }
-
-    private fun sendImmediate(deviceId: String, deviceName: String, payload: Payload) {
-        try {
-            if (payload.uris.isNotEmpty()) {
-                val opened = Core.openFilesFromUris(this, payload.uris)
+            result.onSuccess { opened ->
                 if (opened.isEmpty()) {
-                    Toast.makeText(this, "Could not read shared files", Toast.LENGTH_SHORT).show()
-                    finish()
-                    return
+                    val msg = "Could not read shared files"
+                    Notifications.showSendFailed(this@ShareActivity, deviceName, msg)
+                    Toast.makeText(this@ShareActivity, msg, Toast.LENGTH_SHORT).show()
+                } else {
+                    wispCore.sendFiles(deviceId, opened, deviceName)
+                    Toast.makeText(this@ShareActivity, "Sending to $deviceName", Toast.LENGTH_SHORT).show()
                 }
-                wispCore.sendFiles(deviceId, opened)
-            } else if (!payload.text.isNullOrEmpty()) {
-                wispCore.sendText(deviceId, payload.text)
+            }.onFailure { err ->
+                Log.w(SHARE_TAG, "Failed to open shared files", err)
+                val msg = Core.readableError(err)
+                Notifications.showSendFailed(this@ShareActivity, deviceName, msg)
+                Toast.makeText(this@ShareActivity, msg, Toast.LENGTH_SHORT).show()
             }
-            Toast.makeText(this, "Sending to $deviceName", Toast.LENGTH_SHORT).show()
-        } catch (_: Throwable) {
-            Toast.makeText(this, "Could not read shared files", Toast.LENGTH_SHORT).show()
+            finish()
         }
-        finish()
     }
 
     private fun launchPairingWithPayload(payload: Payload) {
@@ -141,29 +164,10 @@ class ShareActivity : ComponentActivity() {
                 ShareDevicePickerSheet(
                     devices = devices,
                     subtitle = payload.summary,
-                    onSelect = { device ->
-                        lifecycleScope.launch {
-                            val ok = withContext(Dispatchers.IO) {
-                                runCatching {
-                                    if (payload.uris.isNotEmpty()) {
-                                        val opened = Core.openFilesFromUris(this@ShareActivity, payload.uris)
-                                        if (opened.isEmpty()) return@runCatching false
-                                        wispCore.sendFiles(device.id, opened)
-                                    } else if (!payload.text.isNullOrEmpty()) {
-                                        wispCore.sendText(device.id, payload.text)
-                                    }
-                                    true
-                                }.getOrDefault(false)
-                            }
-                            Toast.makeText(
-                                this@ShareActivity,
-                                if (ok) "Sending to ${device.name}" else "Could not read shared files",
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                            finish()
-                        }
+                    onSelect = { device -> sendToDevice(device.id, device.name, payload) },
+                    onDismiss = {
+                        if (!sendStarted.get()) finish()
                     },
-                    onDismiss = { finish() },
                 )
             }
         }
@@ -171,26 +175,42 @@ class ShareActivity : ComponentActivity() {
 
     private fun extractPayload(intent: Intent?): Payload? {
         if (intent == null) return null
-        val uris = LinkedHashSet<Uri>()
+        val rawUris = LinkedHashSet<Uri>()
         when (intent.action) {
             Intent.ACTION_SEND -> {
                 IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
-                    ?.let(uris::add)
+                    ?.let(rawUris::add)
             }
             Intent.ACTION_SEND_MULTIPLE -> {
                 IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
-                    ?.forEach(uris::add)
+                    ?.forEach(rawUris::add)
             }
             else -> return null
         }
         intent.clipData?.let { clip ->
             for (i in 0 until clip.itemCount) {
-                clip.getItemAt(i).uri?.let(uris::add)
+                clip.getItemAt(i).uri?.let(rawUris::add)
             }
         }
+
+        val allowedUris = ArrayList<Uri>(rawUris.size)
+        var rejectedUnsafe = false
+        for (uri in rawUris) {
+            if (Core.isAllowedExternalUri(this, uri)) {
+                allowedUris.add(uri)
+            } else {
+                rejectedUnsafe = true
+                Log.w(SHARE_TAG, "Rejected unsafe URI: scheme=${uri.scheme} authority=${uri.authority}")
+            }
+        }
+
         val text = intent.getStringExtra(Intent.EXTRA_TEXT)
-        if (uris.isEmpty() && text.isNullOrEmpty()) return null
-        return Payload(uris = uris.toList(), text = text)
+        if (allowedUris.isEmpty() && text.isNullOrEmpty() && !rejectedUnsafe) return null
+        return Payload(
+            uris = allowedUris,
+            text = text,
+            rejectedUnsafeUri = rejectedUnsafe,
+        )
     }
 }
 

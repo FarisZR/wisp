@@ -21,6 +21,7 @@ import io.github.fariszr.wisp.engine.OpenFile
 import io.github.fariszr.wisp.engine.Phase
 import io.github.fariszr.wisp.engine.Transfer
 import io.github.fariszr.wisp.engine.Wisp
+import io.github.fariszr.wisp.engine.WispException
 import io.github.fariszr.wisp.engine.needsSync
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,6 +39,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.util.Collections
 import java.util.concurrent.Executors
@@ -46,6 +49,8 @@ import java.util.concurrent.atomic.AtomicInteger
 
 private const val TAG = "WispCore"
 private const val STOP_GRACE_MS = 1_500L
+private const val DEVICE_CACHE_PREFS = "wisp_device_cache"
+private const val KEY_DEVICES_JSON = "devices_json"
 
 class Core(context: Context) {
     private val appContext = context.applicationContext
@@ -69,7 +74,7 @@ class Core(context: Context) {
     private val pendingWork = AtomicInteger(0)
     private val notifiedFinals = Collections.synchronizedSet(HashSet<String>())
 
-    private val _devices = MutableStateFlow<List<Device>>(emptyList())
+    private val _devices = MutableStateFlow(readDeviceCache(appContext))
     val devices: StateFlow<List<Device>> = _devices.asStateFlow()
 
     private val _transfers = MutableStateFlow<List<Transfer>>(emptyList())
@@ -113,11 +118,9 @@ class Core(context: Context) {
     }
 
     private fun release(lease: Lease) {
-        val shouldScheduleStop: Boolean
         synchronized(leasesLock) {
             leases.remove(lease)
-            shouldScheduleStop = leases.isEmpty()
-            if (shouldScheduleStop) {
+            if (leases.isEmpty()) {
                 pendingStopJob?.cancel()
                 pendingStopJob = scope.launch {
                     delay(STOP_GRACE_MS)
@@ -176,10 +179,9 @@ class Core(context: Context) {
         val currentTransfers = runCatching { instance.transfers().reversed() }.getOrDefault(emptyList())
         val currentName = runCatching { instance.name() }.getOrElse { defaultDeviceName(appContext) }
 
-        _devices.value = currentDevices
+        publishDevices(currentDevices)
         _transfers.value = currentTransfers
         _name.value = currentName
-        Shortcuts.update(appContext, currentDevices)
         instance
     }
 
@@ -201,13 +203,18 @@ class Core(context: Context) {
         _devices.value = _devices.value.map { it.copy(connected = false) }
     }
 
+    private fun publishDevices(list: List<Device>) {
+        _devices.value = list
+        Shortcuts.update(appContext, list)
+        writeDeviceCacheIfChanged(appContext, list)
+    }
+
     private val engineListener = object : Listener {
         override fun onDevicesChanged() {
             scope.launch(Dispatchers.IO) {
                 val wisp = engine ?: return@launch
                 val list = runCatching { wisp.devices() }.getOrNull() ?: return@launch
-                _devices.value = list
-                Shortcuts.update(appContext, list)
+                publishDevices(list)
             }
         }
 
@@ -217,8 +224,7 @@ class Core(context: Context) {
                 if (wisp != null) {
                     val list = runCatching { wisp.devices() }.getOrNull()
                     if (list != null) {
-                        _devices.value = list
-                        Shortcuts.update(appContext, list)
+                        publishDevices(list)
                     }
                 }
                 _pairedEvents.tryEmit(device)
@@ -294,8 +300,9 @@ class Core(context: Context) {
         }
     }
 
-    fun sendFiles(deviceId: String, files: List<OpenFile>) {
+    fun sendFiles(deviceId: String, files: List<OpenFile>, deviceName: String? = null) {
         if (files.isEmpty()) return
+        val targetName = deviceName ?: cachedDeviceName(deviceId)
         Shortcuts.reportUsed(appContext, deviceId)
         pendingWork.incrementAndGet()
         runCatching { TransferService.start(appContext) }
@@ -315,14 +322,16 @@ class Core(context: Context) {
                 if (!handedOff) {
                     closeOpenFiles(files)
                 }
+                Notifications.showSendFailed(appContext, targetName, readableError(t))
             } finally {
                 pendingWork.decrementAndGet()
             }
         }
     }
 
-    fun sendText(deviceId: String, text: String) {
+    fun sendText(deviceId: String, text: String, deviceName: String? = null) {
         if (text.isEmpty()) return
+        val targetName = deviceName ?: cachedDeviceName(deviceId)
         Shortcuts.reportUsed(appContext, deviceId)
         pendingWork.incrementAndGet()
         runCatching { TransferService.start(appContext) }
@@ -337,6 +346,7 @@ class Core(context: Context) {
                 }
             } catch (t: Throwable) {
                 Log.e(TAG, "sendText failed", t)
+                Notifications.showSendFailed(appContext, targetName, readableError(t))
             } finally {
                 pendingWork.decrementAndGet()
             }
@@ -419,9 +429,7 @@ class Core(context: Context) {
     suspend fun unpair(deviceId: String) {
         withEngine("unpair") { wisp ->
             wisp.unpair(deviceId)
-            val list = wisp.devices()
-            _devices.value = list
-            Shortcuts.update(appContext, list)
+            publishDevices(wisp.devices())
         }
     }
 
@@ -499,8 +507,15 @@ class Core(context: Context) {
         }
     }
 
+    fun cachedDevices(): List<Device> {
+        val live = _devices.value
+        if (live.isNotEmpty() || engine != null) return live
+        return readDeviceCache(appContext)
+    }
+
     fun cachedDeviceName(deviceId: String): String {
         _devices.value.firstOrNull { it.id == deviceId }?.name?.let { return it }
+        readDeviceCache(appContext).firstOrNull { it.id == deviceId }?.name?.let { return it }
         Shortcuts.cachedDeviceName(appContext, deviceId)?.let { return it }
         return "device"
     }
@@ -598,6 +613,69 @@ class Core(context: Context) {
             }
         }
 
+        /**
+         * Rejects file:// URIs and content URIs belonging to this app so an external caller
+         * cannot make our exported ShareActivity read private app files such as identity.key.
+         */
+        fun isAllowedExternalUri(context: Context, uri: Uri): Boolean {
+            if (!"content".equals(uri.scheme, ignoreCase = true)) return false
+            val authority = uri.authority?.takeIf { it.isNotBlank() } ?: return false
+            val ownPackage = context.applicationContext.packageName
+            if (authority.equals("$ownPackage.fileprovider", ignoreCase = true)) return false
+            val provider = runCatching {
+                context.packageManager.resolveContentProvider(authority, 0)
+            }.getOrNull()
+            if (provider?.packageName == ownPackage) return false
+            return true
+        }
+
+        fun readDeviceCache(context: Context): List<Device> {
+            val prefs = context.applicationContext
+                .getSharedPreferences(DEVICE_CACHE_PREFS, Context.MODE_PRIVATE)
+            val raw = prefs.getString(KEY_DEVICES_JSON, null)
+            if (raw == null) {
+                // Fallback for existing installs before the cache preference was written.
+                return Shortcuts.cachedDevices(context)
+            }
+            return runCatching {
+                val arr = JSONArray(raw)
+                buildList(arr.length()) {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.getJSONObject(i)
+                        val kind = runCatching { DeviceKind.valueOf(obj.getString("kind")) }
+                            .getOrDefault(DeviceKind.PHONE)
+                        add(
+                            Device(
+                                id = obj.getString("id"),
+                                name = obj.getString("name"),
+                                kind = kind,
+                                connected = false,
+                            )
+                        )
+                    }
+                }
+            }.getOrDefault(emptyList())
+        }
+
+        private fun writeDeviceCacheIfChanged(context: Context, devices: List<Device>) {
+            val arr = JSONArray()
+            for (device in devices) {
+                arr.put(
+                    JSONObject().apply {
+                        put("id", device.id)
+                        put("name", device.name)
+                        put("kind", device.kind.name)
+                    }
+                )
+            }
+            val encoded = arr.toString()
+            val prefs = context.applicationContext
+                .getSharedPreferences(DEVICE_CACHE_PREFS, Context.MODE_PRIVATE)
+            if (prefs.getString(KEY_DEVICES_JSON, null) != encoded) {
+                prefs.edit().putString(KEY_DEVICES_JSON, encoded).apply()
+            }
+        }
+
         fun openFilesFromUris(context: Context, uris: List<Uri>): List<OpenFile> {
             val resolver = context.contentResolver
             val opened = ArrayList<OpenFile>(uris.size)
@@ -621,6 +699,12 @@ class Core(context: Context) {
                 } catch (_: Throwable) {
                 }
             }
+        }
+
+        fun readableError(t: Throwable): String = when (t) {
+            is WispException -> t.message?.takeIf { it.isNotBlank() } ?: "Transfer failed"
+            is SecurityException, is java.io.IOException -> "Could not read the selected file"
+            else -> "Could not start transfer"
         }
 
         private fun queryDisplayName(context: Context, uri: Uri): String {

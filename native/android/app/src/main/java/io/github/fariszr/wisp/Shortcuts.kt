@@ -5,6 +5,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.util.Log
 import androidx.core.app.Person
 import androidx.core.content.ContextCompat
 import androidx.core.content.pm.ShortcutInfoCompat
@@ -13,47 +14,77 @@ import androidx.core.graphics.drawable.IconCompat
 import io.github.fariszr.wisp.engine.Device
 import io.github.fariszr.wisp.engine.DeviceKind
 
+private const val SHORTCUTS_TAG = "WispShortcuts"
+
 object Shortcuts {
     const val SHARE_CATEGORY = "io.github.fariszr.wisp.category.SHARE_TARGET"
     const val ACTION_SEND_TO_DEVICE = "io.github.fariszr.wisp.action.SEND_TO_DEVICE"
     const val EXTRA_DEVICE_ID = "io.github.fariszr.wisp.extra.DEVICE_ID"
 
+    private data class DeviceKey(
+        val id: String,
+        val name: String,
+        val kind: DeviceKind,
+    )
+
+    private val lock = Any()
+    private var lastSynced: List<DeviceKey>? = null
+
     fun update(context: Context, devices: List<Device>) {
         val app = context.applicationContext
         val max = ShortcutManagerCompat.getMaxShortcutCountPerActivity(app).coerceAtLeast(4)
         val keep = devices.take(max)
-        val keepIds = keep.mapTo(HashSet()) { it.id }
+        val nextKeys = keep.map { DeviceKey(it.id, it.name.ifBlank { "Device" }, it.kind) }
 
-        val existingIds = ShortcutManagerCompat.getDynamicShortcuts(app).map { it.id }
-        val removed = existingIds.filterNot { it in keepIds }
-        if (removed.isNotEmpty()) {
-            ShortcutManagerCompat.removeDynamicShortcuts(app, removed)
-            ShortcutManagerCompat.removeLongLivedShortcuts(app, removed)
-        }
+        synchronized(lock) {
+            // Skip ShortcutManager calls on connect/disconnect when (id, name, kind) did not change.
+            if (nextKeys == lastSynced) return
 
-        val shortcuts = keep.mapIndexed { index, device ->
-            val label = device.name.ifBlank { "Device" }
-            val intent = Intent(app, MainActivity::class.java).apply {
-                action = ACTION_SEND_TO_DEVICE
-                putExtra(EXTRA_DEVICE_ID, device.id)
+            val existing = ShortcutManagerCompat.getDynamicShortcuts(app)
+            if (lastSynced == null) {
+                val existingPairs = existing.map { it.id to it.shortLabel.toString() }
+                val nextPairs = nextKeys.map { it.id to it.name }
+                val cachedKeys = Core.readDeviceCache(app).take(max)
+                    .map { DeviceKey(it.id, it.name.ifBlank { "Device" }, it.kind) }
+                if (existingPairs == nextPairs && cachedKeys == nextKeys) {
+                    lastSynced = nextKeys
+                    return
+                }
             }
-            ShortcutInfoCompat.Builder(app, device.id)
-                .setShortLabel(label)
-                .setLongLabel(label)
-                .setCategories(setOf(SHARE_CATEGORY))
-                .setLongLived(true)
-                .setRank(index)
-                .setPerson(
-                    Person.Builder()
-                        .setName(label)
-                        .setKey(device.id)
-                        .build()
-                )
-                .setIcon(deviceIcon(app, device.kind))
-                .setIntent(intent)
-                .build()
+
+            val keepIds = nextKeys.mapTo(HashSet()) { it.id }
+            val removed = existing.map { it.id }.filterNot { it in keepIds }
+            if (removed.isNotEmpty()) {
+                ShortcutManagerCompat.removeDynamicShortcuts(app, removed)
+                ShortcutManagerCompat.removeLongLivedShortcuts(app, removed)
+            }
+
+            val shortcuts = keep.mapIndexed { index, device ->
+                val label = device.name.ifBlank { "Device" }
+                val intent = Intent(app, MainActivity::class.java).apply {
+                    action = ACTION_SEND_TO_DEVICE
+                    putExtra(EXTRA_DEVICE_ID, device.id)
+                }
+                ShortcutInfoCompat.Builder(app, device.id)
+                    .setShortLabel(label)
+                    .setLongLabel(label)
+                    .setCategories(setOf(SHARE_CATEGORY))
+                    .setLongLived(true)
+                    .setRank(index)
+                    .setPerson(
+                        Person.Builder()
+                            .setName(label)
+                            .setKey(device.id)
+                            .build()
+                    )
+                    .setIcon(deviceIcon(app, device.kind))
+                    .setIntent(intent)
+                    .build()
+            }
+            ShortcutManagerCompat.setDynamicShortcuts(app, shortcuts)
+            lastSynced = nextKeys
+            Log.d(SHORTCUTS_TAG, "Updated ${shortcuts.size} dynamic shortcuts")
         }
-        ShortcutManagerCompat.setDynamicShortcuts(app, shortcuts)
     }
 
     fun reportUsed(context: Context, deviceId: String) {
@@ -65,6 +96,17 @@ object Shortcuts {
             .firstOrNull { it.id == deviceId }
             ?.shortLabel
             ?.toString()
+    }
+
+    fun cachedDevices(context: Context): List<Device> {
+        return ShortcutManagerCompat.getDynamicShortcuts(context.applicationContext).map { sc ->
+            Device(
+                id = sc.id,
+                name = sc.shortLabel.toString(),
+                kind = DeviceKind.PHONE,
+                connected = false,
+            )
+        }
     }
 
     private fun deviceIcon(context: Context, kind: DeviceKind): IconCompat {

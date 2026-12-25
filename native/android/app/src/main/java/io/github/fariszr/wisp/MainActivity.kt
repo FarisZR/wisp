@@ -92,23 +92,31 @@ class MainActivity : ComponentActivity() {
                     val share = pendingShare ?: return
                     pendingShare = null
                     scope.launch {
-                        val ok = withContext(Dispatchers.IO) {
+                        val result = withContext(Dispatchers.IO) {
                             runCatching {
                                 if (share.uris.isNotEmpty()) {
-                                    val files = Core.openFilesFromUris(this@MainActivity, share.uris)
-                                    if (files.isEmpty()) return@runCatching false
-                                    core.sendFiles(device.id, files)
+                                    val safeUris = share.uris.filter {
+                                        Core.isAllowedExternalUri(this@MainActivity, it)
+                                    }
+                                    val files = Core.openFilesFromUris(this@MainActivity, safeUris)
+                                    if (files.isEmpty()) error("Could not read shared files")
+                                    core.sendFiles(device.id, files, device.name)
                                 } else if (!share.text.isNullOrEmpty()) {
-                                    core.sendText(device.id, share.text)
+                                    core.sendText(device.id, share.text, device.name)
                                 }
-                                true
-                            }.getOrDefault(false)
+                            }
                         }
-                        Toast.makeText(
-                            this@MainActivity,
-                            if (ok) "Sending to ${device.name}" else "Could not read shared files",
-                            Toast.LENGTH_SHORT,
-                        ).show()
+                        result.onSuccess {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Sending to ${device.name}",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }.onFailure { err ->
+                            val msg = Core.readableError(err)
+                            Notifications.showSendFailed(this@MainActivity, device.name, msg)
+                            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                        }
                     }
                 }
 
@@ -120,19 +128,24 @@ class MainActivity : ComponentActivity() {
                     pickingFilesForDevice = false
                     if (target == null || uris.isEmpty()) return@rememberLauncherForActivityResult
                     scope.launch {
-                        val ok = withContext(Dispatchers.IO) {
+                        val result = withContext(Dispatchers.IO) {
                             runCatching {
                                 val files = Core.openFilesFromUris(this@MainActivity, uris)
-                                if (files.isEmpty()) return@runCatching false
-                                core.sendFiles(target.id, files)
-                                true
-                            }.getOrDefault(false)
+                                if (files.isEmpty()) error("Could not read selected files")
+                                core.sendFiles(target.id, files, target.name)
+                            }
                         }
-                        Toast.makeText(
-                            this@MainActivity,
-                            if (ok) "Sending to ${target.name}" else "Could not read selected files",
-                            Toast.LENGTH_SHORT,
-                        ).show()
+                        result.onSuccess {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Sending to ${target.name}",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        }.onFailure { err ->
+                            val msg = Core.readableError(err)
+                            Notifications.showSendFailed(this@MainActivity, target.name, msg)
+                            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                        }
                     }
                 }
 
@@ -181,7 +194,7 @@ class MainActivity : ComponentActivity() {
                             filePicker.launch("*/*")
                         },
                         onSendText = { device, text ->
-                            core.sendText(device.id, text)
+                            core.sendText(device.id, text, device.name)
                             Toast.makeText(
                                 this@MainActivity,
                                 "Sending to ${device.name}",
@@ -197,7 +210,7 @@ class MainActivity : ComponentActivity() {
                                     Toast.LENGTH_SHORT,
                                 ).show()
                             } else {
-                                core.sendText(device.id, clip)
+                                core.sendText(device.id, clip, device.name)
                                 Toast.makeText(
                                     this@MainActivity,
                                     "Sending to ${device.name}",

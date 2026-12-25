@@ -9,7 +9,6 @@ import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
-import io.github.fariszr.wisp.engine.Phase
 import io.github.fariszr.wisp.engine.needsSync
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -20,8 +19,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TAG = "TransferService"
 private const val WAKELOCK_TIMEOUT_MS = 10 * 60 * 1000L
@@ -35,15 +34,14 @@ class TransferService : Service() {
     private var monitorJob: Job? = null
     private var notifyJob: Job? = null
     private var lastNotifyAt = 0L
+    // Main-thread owned so onStartCommand and stopSelfResult never interleave.
     private var latestStartId = 0
-    private val stopping = AtomicBoolean(false)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         latestStartId = startId
-        stopping.set(false)
-        isRunning = true
+        activeInstance = this
 
         val core = wispCore
         startForeground(
@@ -70,21 +68,24 @@ class TransferService : Service() {
 
     override fun onTimeout(startId: Int, fgsType: Int) {
         Log.w(TAG, "Foreground service timeout reached; parking and scheduling SyncWorker")
-        if (!stopping.compareAndSet(false, true)) return
+        if (activeInstance === this) activeInstance = null
+        notifyJob?.cancel()
+        monitorJob?.cancel()
         val core = wispCore
         runBlocking {
             withTimeoutOrNull(2_000L) {
                 handleUnfinishedBeforeStop(core)
             }
         }
-        cleanupResources()
+        releaseResources()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     override fun onDestroy() {
-        isRunning = false
-        cleanupResources()
+        if (activeInstance === this) activeInstance = null
+        releaseResources()
+        stopForeground(STOP_FOREGROUND_REMOVE)
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -95,7 +96,7 @@ class TransferService : Service() {
                 core.transfers.collect { list ->
                     val now = System.currentTimeMillis()
                     val force = list.any { it.phase.isFinal() } || now - lastNotifyAt >= NOTIFY_MIN_INTERVAL_MS
-                    if (force && !stopping.get()) {
+                    if (force && activeInstance === this@TransferService) {
                         lastNotifyAt = now
                         updateOngoingNotification(list)
                     }
@@ -111,23 +112,30 @@ class TransferService : Service() {
                     refreshWakeLock()
                     val busy = core.hasPendingWork || core.isBusyNow()
                     if (!busy) {
-                        if (stopping.compareAndSet(false, true)) {
-                            handleUnfinishedBeforeStop(core)
-                            val targetStartId = latestStartId
-                            // Only finish if no newer command arrived while we parked.
-                            if (!core.hasPendingWork && !core.isBusyNow()) {
-                                cleanupResources()
-                                stopForeground(STOP_FOREGROUND_REMOVE)
-                                if (stopSelfResult(targetStartId)) {
-                                    return@launch
+                        val candidateStartId = withContext(Dispatchers.Main) { latestStartId }
+                        handleUnfinishedBeforeStop(core)
+                        // Re-check busy and call stopSelfResult on Main so onStartCommand cannot race.
+                        val stillBusy = core.hasPendingWork || core.isBusyNow()
+                        val stopped = if (stillBusy) {
+                            false
+                        } else {
+                            withContext(Dispatchers.Main) {
+                                if (latestStartId != candidateStartId || core.hasPendingWork) {
+                                    Log.d(TAG, "Stop aborted: newer startId ($latestStartId != $candidateStartId)")
+                                    false
+                                } else if (stopSelfResult(candidateStartId)) {
+                                    Log.d(TAG, "Stopped cleanly for startId=$candidateStartId")
+                                    if (activeInstance === this@TransferService) activeInstance = null
+                                    true
+                                } else {
+                                    Log.d(TAG, "stopSelfResult($candidateStartId) returned false; staying alive")
+                                    false
                                 }
-                                // A new onStartCommand raced in; re-acquire and continue.
-                                stopping.set(false)
-                                acquireWakeLock()
-                                lease = core.acquire("TransferService")
-                            } else {
-                                stopping.set(false)
                             }
+                        }
+                        if (stopped) {
+                            // Leave resource release to onDestroy(); never cancel monitorJob while alive.
+                            return@launch
                         }
                     }
                     delay(POLL_INTERVAL_MS)
@@ -179,11 +187,7 @@ class TransferService : Service() {
         }
     }
 
-    private fun cleanupResources() {
-        notifyJob?.cancel()
-        notifyJob = null
-        monitorJob?.cancel()
-        monitorJob = null
+    private fun releaseResources() {
         lease?.close()
         lease = null
         try {
@@ -199,8 +203,10 @@ class TransferService : Service() {
         private const val EXTRA_WAKE_BODY = "wake_body"
 
         @Volatile
-        var isRunning: Boolean = false
-            private set
+        private var activeInstance: TransferService? = null
+
+        val isRunning: Boolean
+            get() = activeInstance != null
 
         fun start(context: Context) {
             val intent = Intent(context.applicationContext, TransferService::class.java).apply {
