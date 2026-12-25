@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Wisp</string>
+    <string name="channel_transfers">Transfers</string>
+    <string name="channel_transfers_desc">Progress for files being sent or received</string>
+    <string name="channel_received">Received</string>
+    <string name="channel_received_desc">Files and text received from paired devices</string>
+    <string name="channel_waiting">Waiting</string>
+    <string name="channel_waiting_desc">Transfers waiting for an offline device</string>
+</resources>
