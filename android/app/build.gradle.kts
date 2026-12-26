@@ -98,6 +98,9 @@ val hasReleaseSigning = !releaseStoreFile.isNullOrBlank() &&
     !releaseKeyAlias.isNullOrBlank() &&
     !releaseKeyPassword.isNullOrBlank()
 
+val releaseVersionName = System.getenv("WISP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.1.0"
+val releaseVersionCode = System.getenv("WISP_VERSION_CODE")?.toIntOrNull() ?: 100
+
 android {
     namespace = "io.github.fariszr.wisp"
     compileSdk {
@@ -110,8 +113,8 @@ android {
         applicationId = "io.github.fariszr.wisp"
         minSdk = 30
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = releaseVersionCode
+        versionName = releaseVersionName
 
         ndk {
             abiFilters.addAll(requestedAbis.get())

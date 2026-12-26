@@ -23,7 +23,39 @@ otherwise go through a relay that sees only encrypted data.
 after a restart. If the other device is off, the files wait and go out when it
 is back.
 
-## Install on Linux
+## Install on Linux (GNOME)
+
+### Via Homebrew (recommended)
+
+Requires [Homebrew](https://brew.sh) 6+ on Linux (x86_64 or ARM64) and GNOME
+Shell 48–51:
+
+```sh
+brew tap fariszr/tap
+brew trust fariszr/tap
+brew install --cask wisp
+```
+
+Then enable the background service and GNOME Shell extension once:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now wisp.service
+gnome-extensions enable wisp@fariszr.github.io   # log out/in first if needed
+```
+
+For the Files ("Send to") right-click menu, make sure your distro's
+`nautilus-python` package (`python3-nautilus` on Debian/Ubuntu,
+`nautilus-python` on Fedora, `python-nautilus` on Arch) is installed and
+restart Files (`nautilus -q`).
+
+To update later:
+
+```sh
+brew update && brew upgrade wisp
+```
+
+### From source
 
 ```sh
 ./linux/install.sh          # builds and installs into ~/.local
@@ -35,7 +67,14 @@ extension and the "Send to" entry in Files. Everything also works from a
 terminal: `wisp send photo.jpg`, `wisp text "hello"`, `wisp devices`.
 `./linux/install.sh --uninstall` removes it.
 
-## Build for Android
+## Install on Android
+
+Download the latest signed APK from
+[GitHub Releases](https://github.com/FarisZR/wisp/releases/latest), or track
+`https://github.com/FarisZR/wisp` in
+[Obtainium](https://github.com/ImranR98/Obtainium) for automatic updates.
+
+### Build from source
 
 Needs the Android SDK with an NDK, JDK 21, and Rust with the Android targets:
 
@@ -43,6 +82,16 @@ Needs the Android SDK with an NDK, JDK 21, and Rust with the Android targets:
 rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 cd android
 ./gradlew assembleRelease
+```
+
+## Cutting a release
+
+Push a version tag to build signed Android APKs and Linux x86_64/ARM64 tarballs
+and publish a GitHub Release:
+
+```sh
+git tag v0.1.0
+git push origin v0.1.0
 ```
 
 ## Good to know
